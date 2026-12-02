@@ -1,0 +1,4 @@
+websockets>=14
+requests
+cryptography
+python-dotenv
