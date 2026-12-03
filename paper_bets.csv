@@ -21,3 +21,5 @@ opened,ticker,name,stake,entry,target,high_after_entry,hit_target,favorite_won,P
 2026-12-02 09:57,KXITFMATCH-26DEC02PERSCH-PER,PER in Perot vs Schlagenhauf,25.0,0.34,0.68,0.67,False,False,-25.0,-25.0
 2026-12-02 10:39,KXITFMATCH-26DEC02ANTRIH-ANT,ANT in Anthrop vs Rihane,25.0,0.35,0.7,0.5,False,False,-25.0,-25.0
 2026-12-02 11:08,KXITFMATCH-26DEC02ROVCAR-ROV,ROV in Roveri Sidney vs Carvalho,25.0,0.35,0.7,0.35,False,False,-25.0,-25.0
+2026-12-02 10:07,KXITFMATCH-26DEC02LEOKAP-KAP,KAP in Leon vs Kapasi,25.0,0.35,0.7,0.99,True,True,25.0,46.43
+2026-12-02 13:39,KXITFMATCH-26DEC02DUSRAK-DUS,DUS in Dussault vs Rakhmatullayev,25.0,0.34,0.68,0.34,False,False,-25.0,-25.0

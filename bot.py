@@ -35,6 +35,8 @@ from datetime import datetime
 
 from dotenv import load_dotenv
 
+from recorder import Recorder
+
 load_dotenv()
 
 # ---------------------------------------------------------------- settings
@@ -64,14 +66,22 @@ FAVORITE_BASIS = os.environ.get("FAVORITE_BASIS", "start").lower()
 # Only alert once the match's scheduled start time (from Kalshi) has passed.
 LIVE_ONLY = os.environ.get("LIVE_ONLY", "true").lower() == "true"
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")  # remembers prices across restarts
+# First set filter: only bet when the favorite LOSES the first set and is at or below
+# DROP_BELOW within SET_GRACE_SECONDS of the set ending. Favorite won set 1, or still
+# above the threshold after the grace period: the match gets dropped.
+FIRST_SET_FILTER = os.environ.get("FIRST_SET_FILTER", "true").lower() == "true"
+SET_GRACE_SECONDS = float(os.environ.get("SET_GRACE_SECONDS", "60"))
+# Data recorder: saves every price update, score change and result for backtesting.
+RECORD = os.environ.get("RECORD", "true").lower() == "true"
+DB_FILE = os.environ.get("DB_FILE", "market_data.db")
 # Paper trading: two pretend accounts bet BET_SIZE at every alert.
-#   SAFE ("Safe") sells at SELL_MULTIPLE x the buy price.
-#   RISKY ("Risky") holds until the match ends.
+#   SAFE ("Pussy") sells at SELL_MULTIPLE x the buy price.
+#   RISKY ("Gore Man") holds until the match ends.
 START_BALANCE = float(os.environ.get("START_BALANCE", "1000"))
 BET_SIZE = float(os.environ.get("BET_SIZE", "25"))
 SELL_MULTIPLE = float(os.environ.get("SELL_MULTIPLE", "2"))
-SAFE_NAME = os.environ.get("SAFE_NAME", "Safe")
-RISKY_NAME = os.environ.get("RISKY_NAME", "Risky")
+SAFE_NAME = os.environ.get("SAFE_NAME", "Pussy")
+RISKY_NAME = os.environ.get("RISKY_NAME", "Gore Man")
 REPORT_HOUR = int(os.environ.get("REPORT_HOUR", "10"))  # daily report time, your PC's local hour
 BETS_FILE = os.environ.get("BETS_FILE", "paper_bets.csv")  # log of every finished paper bet
 GREEN, RED, BLUE, ORANGE = 0x2ECC71, 0xE74C3C, 0x3498DB, 0xF39C12
@@ -174,9 +184,9 @@ def event_of(market_ticker: str) -> str:
 
 
 def fetch_start_times(events: list):
-    """Asks Kalshi for each event's scheduled start and title.
-    Returns ({event: unix seconds}, {event: title})."""
-    found, titles = {}, {}
+    """Asks Kalshi for each event's scheduled start, title and milestone id.
+    Returns ({event: unix seconds}, {event: title}, {event: milestone id})."""
+    found, titles, mids = {}, {}, {}
     for i in range(0, len(events), 50):
         batch = events[i:i + 50]
         try:
@@ -201,7 +211,40 @@ def fetch_start_times(events: list):
             for e in (m.get("primary_event_tickers") or []) + (m.get("related_event_tickers") or []):
                 if e in wanted and e not in found:
                     found[e] = ts
-    return found, titles
+                    if m.get("id"):
+                        mids[e] = m["id"]
+    return found, titles, mids
+
+
+def player_position(market_ticker: str):
+    """1 if the market's player is listed first in the match, 2 if second, None if unsure.
+    KXITFMATCH-26DEC02ANTRIH-ANT -> codes 'ANTRIH', player 'ANT' -> 1."""
+    try:
+        codes = market_ticker.split("-")[1][7:]  # drop the 26DEC02 date
+        code = market_ticker.rsplit("-", 1)[1]
+    except IndexError:
+        return None
+    first, last = codes.startswith(code), codes.endswith(code)
+    if first and not last:
+        return 1
+    if last and not first:
+        return 2
+    return None
+
+
+def fetch_event_results(event: str) -> list:
+    """Every market in one match with its player name and result ('yes', 'no' or '')."""
+    r = requests.get(f"{REST_URL}/markets", params={"event_ticker": event}, timeout=15)
+    r.raise_for_status()
+    return r.json().get("markets") or []
+
+
+def fetch_live_data(milestone_ids: list) -> list:
+    """Raw live data (scores, status) for up to 100 milestones."""
+    r = requests.get(f"{REST_URL}/live_data/batch",
+                     params=[("milestone_ids", m) for m in milestone_ids[:100]], timeout=15)
+    r.raise_for_status()
+    return r.json().get("live_datas") or []
 
 
 # ---------------------------------------------------------------- logic
@@ -211,6 +254,10 @@ class Watcher:
     def __init__(self):
         self.start = {}         # event ticker -> scheduled start (unix seconds)
         self.title = {}         # event ticker -> "Player A vs Player B"
+        self.milestone = {}     # event ticker -> Kalshi milestone id (for live scores)
+        self.score = {}         # event ticker -> "6-3 2-1" set scores, first player's view
+        self.set1_lost = {}     # ticker -> [time set 1 loss seen, "3-6"]
+        self.decided = {}       # ticker -> why the first set filter is done with it
         self.start_checked = {} # event ticker -> last failed lookup time
         self.first_seen = {}    # ticker -> [first price, unix time]
         self.last_seen = {}     # ticker -> [latest price, unix time]
@@ -222,6 +269,7 @@ class Watcher:
         self.tennis_updates = 0 # ticker messages for tennis markets
         self.last_ask = {}      # ticker -> latest ask
         self.bets = PaperBets()
+        self.rec = None         # Recorder, when RECORD is on
 
     @staticmethod
     def price_from(msg: dict):
@@ -275,6 +323,9 @@ class Watcher:
         self.last_seen[ticker] = [price, now]
         if ticker in self.alerted:
             return None
+        if FIRST_SET_FILTER:
+            self.peak[ticker] = max(self.peak.get(ticker, 0.0), price)
+            return self.check_set1(ticker, now)
         peak = max(self.peak.get(ticker, 0.0), price)
         self.peak[ticker] = peak
 
@@ -292,6 +343,55 @@ class Watcher:
             return (o if o is not None else 0.0), peak, price
         return None
 
+    def check_set1(self, ticker: str, now: float):
+        """First set filter: alert if the favorite lost set 1 and sits at or below
+        the threshold within the grace period. Returns the alert tuple or None."""
+        if ticker in self.decided or ticker in self.alerted or ticker not in self.set1_lost:
+            return None
+        price = self.last_seen.get(ticker, [1.0])[0]
+        if price <= DROP_BELOW:
+            self.decided[ticker] = f"lost set 1 {self.set1_lost[ticker][1]}, bet at {price * 100:.0f}c"
+            self.alerted.add(ticker)
+            o = self.opening(ticker)
+            return (o if o is not None else 0.0), self.peak.get(ticker, price), price
+        if now - self.set1_lost[ticker][0] > SET_GRACE_SECONDS:
+            self.decided[ticker] = (f"lost set 1 {self.set1_lost[ticker][1]} but still "
+                                    f"{price * 100:.0f}c, skipped")
+            print(f"[skip] {ticker}: {self.decided[ticker]}", flush=True)
+        return None
+
+    def apply_live(self, event: str, d: dict, now: float):
+        """Reads Kalshi live data for one match and records first set results."""
+        sets1 = d.get("competitor1_round_scores") or []
+        sets2 = d.get("competitor2_round_scores") or []
+        self.score[event] = " ".join(f"{a.get('score', 0)}-{b.get('score', 0)}"
+                                     for a, b in zip(sets1, sets2))
+        winners = d.get("round_winners") or []
+        if not winners:
+            return
+        for t in [t for t in self.first_seen if event_of(t) == event]:
+            if t in self.decided or t in self.set1_lost or not self.is_favorite(t):
+                continue
+            pos = player_position(t)
+            if pos is None:
+                self.decided[t] = "couldn't match player to the score, skipped"
+                continue
+            mine = d.get(f"competitor{pos}_id")
+            mine_set = (sets1 if pos == 1 else sets2)[:1]
+            theirs_set = (sets2 if pos == 1 else sets1)[:1]
+            s1 = (f"{mine_set[0].get('score', 0)}-{theirs_set[0].get('score', 0)}"
+                  if mine_set and theirs_set else "")
+            if winners[0] == mine:
+                self.decided[t] = f"won set 1 {s1}, dropped"
+                print(f"[skip] {t}: {self.decided[t]}", flush=True)
+            elif len(winners) >= 2:  # bot found out late, set 1 ended a while ago
+                self.decided[t] = f"lost set 1 {s1} but bot saw it after set 2, skipped"
+                print(f"[skip] {t}: {self.decided[t]}", flush=True)
+            else:
+                self.set1_lost[t] = [now, s1]
+                print(f"[set 1] {t}: favorite lost set 1 {s1}, watching for <= "
+                      f"{DROP_BELOW * 100:.0f}c for {SET_GRACE_SECONDS:g}s", flush=True)
+
     def save(self):
         """Writes state to a temp file, then swaps it in, so a crash mid-write
         never leaves a half-written state.json."""
@@ -299,6 +399,8 @@ class Watcher:
         try:
             with open(tmp, "w") as f:
                 json.dump({"version": 3, "start": self.start, "title": self.title,
+                           "milestone": self.milestone, "score": self.score,
+                           "set1_lost": self.set1_lost, "decided": self.decided,
                            "first_seen": self.first_seen, "last_seen": self.last_seen,
                            "open": self.open, "peak": self.peak,
                            "alerted": sorted(self.alerted), "bets2": self.bets.bets,
@@ -326,6 +428,10 @@ class Watcher:
         events = {event_of(t) for t in keep}
         self.start = {e: v for e, v in d.get("start", {}).items() if e in events}
         self.title = {e: v for e, v in d.get("title", {}).items() if e in events}
+        self.milestone = {e: v for e, v in d.get("milestone", {}).items() if e in events}
+        self.score = {e: v for e, v in d.get("score", {}).items() if e in events}
+        self.set1_lost = {t: v for t, v in d.get("set1_lost", {}).items() if t in keep}
+        self.decided = {t: v for t, v in d.get("decided", {}).items() if t in keep}
         self.bets.bets = d.get("bets2", {})  # paper bets survive restarts
         self.bets.last_report = d.get("last_report", "")
         print(f"Loaded {len(self.first_seen)} markets and {len(self.bets.bets)} paper bets from {STATE_FILE}")
@@ -375,7 +481,13 @@ class Watcher:
                 sent = " ALERTED" if t in self.alerted else ""
                 parts.append(f"{code} {now_p * 100:.0f}c ({o_txt}){fav}{sent}")
             name = self.title.get(e, e)
-            return f"  {start_txt}  {name}\n      " + "  |  ".join(parts)
+            score = f"  [{self.score[e]}]" if self.score.get(e) else ""
+            notes = "".join(f"\n      {t.rsplit('-', 1)[-1]}: {self.decided[t]}"
+                            for t in sorted(by_event[e]) if t in self.decided)
+            notes += "".join(f"\n      {t.rsplit('-', 1)[-1]}: lost set 1 {self.set1_lost[t][1]}, waiting"
+                             for t in sorted(by_event[e])
+                             if t in self.set1_lost and t not in self.decided)
+            return f"  {start_txt}  {name}{score}\n      " + "  |  ".join(parts) + notes
 
         out = [f"LIVE ({len(live)})"] + [line(e) for e in live]
         out += [f"UPCOMING, next 24h ({len(upcoming)})" if not show_all
@@ -402,8 +514,8 @@ class PaperBets:
             "target": round(min(entry * SELL_MULTIPLE, 0.99), 4),
             "opened": now, "high": entry, "sold": None, "sold_at": None,
             "final": None, "final_at": None,
-            "safe": self.balance("safe") >= BET_SIZE,    # skipped if the account is broke
-            "risky": self.balance("risky") >= BET_SIZE,
+            "safe": self.cash("safe") >= BET_SIZE,    # skipped if the account is broke
+            "risky": self.cash("risky") >= BET_SIZE,
         }
         self.bets[ticker] = b
         return b
@@ -447,7 +559,17 @@ class PaperBets:
         p = self.payout(b, acct)
         return None if p is None else p - (b["stake"] if b[acct] else 0.0)
 
+    def in_play(self, acct: str) -> float:
+        """Money sitting in bets that haven't finished for this account."""
+        return sum(b["stake"] for b in self.bets.values()
+                   if b[acct] and self.payout(b, acct) is None)
+
     def balance(self, acct: str) -> float:
+        """Cash plus open bets at cost. Changes only when a bet finishes."""
+        return self.cash(acct) + self.in_play(acct)
+
+    def cash(self, acct: str) -> float:
+        """Money not tied up in open bets."""
         bal = START_BALANCE
         for b in self.bets.values():
             if not b[acct]:
@@ -514,7 +636,8 @@ class PaperBets:
             rate = f"{wa / (wa + la) * 100:.0f}%" if wa + la else "n/a"
             lines += [
                 f"{name}",
-                f"  Balance ${self.balance(acct):,.2f} (started ${START_BALANCE:,.0f})",
+                f"  Balance ${self.balance(acct):,.2f} (started ${START_BALANCE:,.0f}), "
+                f"${self.in_play(acct):,.0f} in open bets",
                 f"  Last {hours:g}h: {w24} {word}, {l24} lost, profit ${p24:+,.2f}",
                 f"  All time: {wa} {word}, {la} lost ({rate}), profit ${pa:+,.2f}",
                 "",
@@ -610,6 +733,8 @@ async def settle_loop(watcher):
 async def handle_alert(watcher: Watcher, ticker: str, open_price: float, peak: float, price: float):
     name = await asyncio.to_thread(market_title, ticker)
     title = f"Favorite down to {price * 100:.0f}c"
+    if ticker in watcher.set1_lost:
+        title = f"Favorite lost set 1 ({watcher.set1_lost[ticker][1]}), down to {price * 100:.0f}c"
     body = (f"{name}\nAt start {open_price * 100:.0f}c, peak {peak * 100:.0f}c, "
             f"now {price * 100:.0f}c\n{ticker}")
     if LIVE_ONLY and watcher.started(ticker, time.time()) is None:
@@ -661,6 +786,8 @@ async def run(watcher: Watcher, key):
                 except ValueError:
                     return 0.0
             bid, ask = num("yes_bid_dollars"), num("yes_ask_dollars")
+            if watcher.rec:
+                watcher.rec.tick(now, ticker, round(price, 4), bid, ask)
             if ask > 0:
                 watcher.last_ask[ticker] = ask
             sold = watcher.bets.on_price(ticker, bid, price, now)
@@ -678,14 +805,21 @@ async def start_time_loop(watcher: Watcher):
     while True:
         now = time.time()
         events = sorted({event_of(t) for t in watcher.first_seen})
-        todo = [e for e in events if e not in watcher.start
+        todo = [e for e in events if (e not in watcher.start or e not in watcher.milestone)
                 and now - watcher.start_checked.get(e, 0) > 600]
         if todo:
-            found, titles = await asyncio.to_thread(fetch_start_times, todo)
+            found, titles, mids = await asyncio.to_thread(fetch_start_times, todo)
             watcher.start.update(found)
             watcher.title.update(titles)
+            watcher.milestone.update(mids)
+            if watcher.rec:
+                for t in watcher.first_seen:
+                    e = event_of(t)
+                    if e in found or e in titles:
+                        watcher.rec.market(t, event=e, title=watcher.title.get(e),
+                                           start_ts=watcher.start.get(e))
             for e in todo:
-                if e not in found:
+                if e not in found or e not in mids:
                     watcher.start_checked[e] = now
         await asyncio.sleep(30)
 
@@ -712,12 +846,17 @@ async def command_loop(watcher: Watcher):
             print(watcher.games_report(show_all=True), flush=True)
         elif cmd in ("bets", "b"):
             print(watcher.bets.recent(), flush=True)
+        elif cmd == "data":
+            print(watcher.rec.counts() if watcher.rec else "Recording is off (RECORD=false).",
+                  flush=True)
+        elif cmd == "score":
+            await show_live_data(watcher)
         elif cmd in ("report", "r"):
             print(watcher.bets.report(), flush=True)
         elif cmd == "report send":
             await asyncio.to_thread(send_alert, "Report (sent by hand)", watcher.bets.report(), BLUE)
         elif cmd:
-            print("Commands: games, games all, bets, report, report send", flush=True)
+            print("Commands: games, games all, bets, report, report send, score, data", flush=True)
 
 
 async def save_loop(watcher: Watcher):
@@ -726,6 +865,114 @@ async def save_loop(watcher: Watcher):
         await asyncio.sleep(30)
         watcher.lock_all(time.time())
         watcher.save()
+
+
+async def live_score_loop(watcher: Watcher):
+    """Every 15 seconds, pulls live scores for started matches with an undecided favorite."""
+    while True:
+        await asyncio.sleep(15)
+        if not FIRST_SET_FILTER:
+            continue
+        now = time.time()
+        events = sorted({event_of(t) for t in watcher.first_seen
+                         if watcher.started(t, now) and watcher.is_favorite(t)
+                         and t not in watcher.decided and t not in watcher.alerted
+                         and t not in watcher.set1_lost and event_of(t) in watcher.milestone})
+        if events:
+            by_mid = {watcher.milestone[e]: e for e in events}
+            try:
+                datas = []
+                mids = list(by_mid)
+                for i in range(0, len(mids), 100):
+                    datas += await asyncio.to_thread(fetch_live_data, mids[i:i + 100])
+            except Exception as e:
+                print("[live score lookup failed]", e, flush=True)
+                datas = []
+            for d in datas:
+                e = by_mid.get(d.get("milestone_id"))
+                if e and isinstance(d.get("details"), dict):
+                    watcher.apply_live(e, d["details"], now)
+        # check matches waiting after a lost first set (price already low, or grace expired)
+        for t in list(watcher.set1_lost):
+            hit = watcher.check_set1(t, now)
+            if hit:
+                watcher.save()
+                asyncio.create_task(handle_alert(watcher, t, *hit))
+
+
+async def recorder_loop(watcher: Watcher):
+    """Saves queued data every 5 seconds. Every 30 seconds, records live scores for all
+    live matches and fetches final results for finished ones."""
+    rec = watcher.rec
+    opens_written = set()
+    tick = 0
+    while True:
+        await asyncio.sleep(5)
+        tick += 1
+        now = time.time()
+        for t, o in watcher.open.items():  # opening prices locked since last time
+            if t not in opens_written:
+                opens_written.add(t)
+                rec.market(t, event=event_of(t), open_price=o)
+        if tick % 6 == 0:
+            live = [e for e, ts in watcher.start.items()
+                    if now >= ts and now - ts < 8 * 3600
+                    and e in watcher.milestone and e not in rec.resolved]
+            by_mid = {watcher.milestone[e]: e for e in live}
+            mids = list(by_mid)
+            finished = []
+            for i in range(0, len(mids), 100):
+                try:
+                    datas = await asyncio.to_thread(fetch_live_data, mids[i:i + 100])
+                except Exception as ex:
+                    print("[recorder live data failed]", ex, flush=True)
+                    break
+                for d in datas:
+                    e = by_mid.get(d.get("milestone_id"))
+                    det = d.get("details")
+                    if not e or not isinstance(det, dict):
+                        continue
+                    rec.score(now, e, det)
+                    if det.get("winner") or det.get("status") == "closed":
+                        finished.append(e)
+            for e in finished:
+                try:
+                    markets = await asyncio.to_thread(fetch_event_results, e)
+                except Exception as ex:
+                    print("[recorder result lookup failed]", e, ex, flush=True)
+                    continue
+                results = [(m.get("result") or "").lower() for m in markets]
+                for m, res in zip(markets, results):
+                    rec.market(m["ticker"], event=e, title=watcher.title.get(e),
+                               player=m.get("yes_sub_title"), start_ts=watcher.start.get(e),
+                               result=res or None)
+                if results and all(r in ("yes", "no", "void") for r in results):
+                    rec.resolved.add(e)
+        try:
+            rec.flush()
+        except Exception as ex:
+            print("[recorder write failed]", ex, flush=True)
+
+
+async def show_live_data(watcher: Watcher):
+    """Prints Kalshi's raw live data for up to 3 live matches (for building set tracking)."""
+    now = time.time()
+    live = [e for e, ts in watcher.start.items()
+            if now >= ts and now - ts < 4 * 3600 and e in watcher.milestone]
+    if not live:
+        print("No live matches with a milestone id yet. Try again in a minute.", flush=True)
+        return
+    picks = live[:3]
+    try:
+        datas = await asyncio.to_thread(fetch_live_data, [watcher.milestone[e] for e in picks])
+    except Exception as e:
+        print("[live data failed]", e, flush=True)
+        return
+    by_mid = {d.get("milestone_id"): d for d in datas}
+    for e in picks:
+        print(f"===== {watcher.title.get(e, e)}  ({e})", flush=True)
+        print(json.dumps(by_mid.get(watcher.milestone[e], "no live data returned"), indent=2),
+              flush=True)
 
 
 async def status_loop(watcher: Watcher):
@@ -763,6 +1010,11 @@ async def main():
     settle_task = asyncio.create_task(settle_loop(watcher))  # noqa: F841
     save_task = asyncio.create_task(save_loop(watcher))  # noqa: F841
     report_task = asyncio.create_task(daily_report_loop(watcher))  # noqa: F841
+    live_task = asyncio.create_task(live_score_loop(watcher))  # noqa: F841
+    if RECORD:
+        watcher.rec = Recorder(DB_FILE)
+        rec_task = asyncio.create_task(recorder_loop(watcher))  # noqa: F841
+        print(f"Recording data to {DB_FILE}. Type data to see how much is saved.", flush=True)
     print("Commands: type games, bets, report, or report send, then press Enter.")
     delay = 1
     try:
@@ -776,6 +1028,8 @@ async def main():
                 delay = min(delay * 2, 60)
     finally:
         watcher.save()  # runs on Ctrl+C too
+        if watcher.rec:
+            watcher.rec.flush()
         print(f"Saved {STATE_FILE}.", flush=True)
 
 
